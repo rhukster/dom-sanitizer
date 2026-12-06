@@ -213,4 +213,54 @@ final class SecurityAdvisoriesTest extends TestCase
         $output = (new DOMSanitizer(DOMSanitizer::HTML))->sanitize('<div><style>a::before{content:"<b>"}</style></div>');
         $this->assertStringContainsString('content:"<b>"', $output);
     }
+
+    /** @dataProvider addedUrlAttributeProvider */
+    public function testAddedUrlAttributesAreSchemeChecked(string $attr, string $input): void
+    {
+        $sanitizer = new DOMSanitizer(DOMSanitizer::HTML);
+        $sanitizer->addAllowedAttributes([$attr]);
+        $sanitizer->addAllowedTags(['object']);
+        $output = $sanitizer->sanitize($input);
+        $this->assertStringNotContainsString(' ' . $attr . '=', $output);
+    }
+
+    public static function addedUrlAttributeProvider(): array
+    {
+        return [
+            'formaction javascript' => ['formaction', '<form><button formaction="javascript:alert(1)" type="submit">go</button></form>'],
+            'formaction tab-split scheme' => ['formaction', "<form><button formaction=\"java\tscript:alert(1)\">go</button></form>"],
+            'formaction html data url' => ['formaction', '<form><input type="submit" formaction="data:text/html,x"></form>'],
+            'object data javascript' => ['data', '<object data="javascript:alert(1)"></object>'],
+        ];
+    }
+
+    public function testAddedFormactionKeepsSafeUrl(): void
+    {
+        $sanitizer = new DOMSanitizer(DOMSanitizer::HTML);
+        $sanitizer->addAllowedAttributes(['formaction']);
+        $output = $sanitizer->sanitize('<form><button formaction="/save" type="submit">go</button></form>');
+        $this->assertStringContainsString('formaction="/save"', $output);
+    }
+
+    public function testSrcdocIsRemovedEvenWhenAllowed(): void
+    {
+        $sanitizer = new DOMSanitizer(DOMSanitizer::HTML);
+        $sanitizer->addAllowedAttributes(['srcdoc']);
+        $sanitizer->addAllowedTags(['iframe']);
+        $output = $sanitizer->sanitize('<iframe srcdoc="<img src=x onerror=alert(1)>"></iframe>');
+        $this->assertStringNotContainsString('srcdoc', $output);
+        $this->assertStringContainsString('<iframe', $output);
+    }
+
+    /** @dataProvider animationTargetProvider */
+    public function testAnimationCannotTargetAddedAttributes(string $target): void
+    {
+        $output = (new DOMSanitizer(DOMSanitizer::SVG))->sanitize('<svg><a><animateTransform attributeName="' . $target . '" values="javascript:alert(1)"/></a></svg>');
+        $this->assertStringNotContainsString('animate', strtolower($output));
+    }
+
+    public static function animationTargetProvider(): array
+    {
+        return [['formaction'], ['srcdoc'], ['data']];
+    }
 }

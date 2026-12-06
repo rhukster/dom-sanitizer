@@ -19,12 +19,12 @@ class DOMSanitizer
     // as much a resource load as http:. Requiring a quote here let
     // `url(//evil.example/x)` through on every attribute. (GHSA-jfrr-ch68-f2w9)
     const EXTERNAL_URL = "/url\s*\(\s*[\"']?[\\x00-\\x20]*(ftp:\/\/|http:\/\/|https:\/\/|\/\/|data:)/i";
-    const JAVASCRIPT_ATTR = "/(\s(?:href|xlink\:href|action|cite|poster|src|srcset|background)\s*=\s*\"javascript:.*?\")/i";
-    const SNEAKY_ONLOAD = "/(\s(?:href|xlink\:href|action|cite|poster|src|srcset|background)\s*=\s*\"data:.*onload.*?\")/i";
+    const JAVASCRIPT_ATTR = "/(\s(?:href|xlink\:href|action|formaction|cite|poster|src|srcset|background|data|codebase|ping)\s*=\s*\"javascript:.*?\")/i";
+    const SNEAKY_ONLOAD = "/(\s(?:href|xlink\:href|action|formaction|cite|poster|src|srcset|background|data|codebase|ping)\s*=\s*\"data:.*onload.*?\")/i";
     // Belt-and-braces for the post-serialization pass: any `data:` URL attribute
     // whose declared MIME is not an inert image type is stripped, mirroring the
     // scheme-level policy in isDangerousUrl(). (GHSA-wcj2-r6vg-rm97, GHSA-mrpv-6x26-mf6c)
-    const SNEAKY_DATA_URL = "/(\s(?:href|xlink\:href|action|cite|poster|src|srcset|background)\s*=\s*\"data:(?!image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon)[;,])[^\"]*\")/i";
+    const SNEAKY_DATA_URL = "/(\s(?:href|xlink\:href|action|formaction|cite|poster|src|srcset|background|data|codebase|ping)\s*=\s*\"data:(?!image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon)[;,])[^\"]*\")/i";
     const NAMESPACE_TAGS = '/xmlns[^=]*="[^"]*"/i';
     const HTML_TAGS = "~<(?:!DOCTYPE|/?(?:html|body))[^>]*>\s*~i";
     const PHP_TAGS = '/<\?(=|php)(.+?)\?>/i';
@@ -143,6 +143,7 @@ class DOMSanitizer
                         $attr_name_prefix = "$attr_prefix:$attr_name";
                     }
                     if ((!in_array(strtolower($attr_name_prefix), $attributes) && !$this->isSpecialCase($attr_name)) ||
+                        in_array(strtolower($attr_name), self::ALWAYS_REMOVED_ATTRS, true) ||
                         $this->isExternalUrl($attr_value) ||
                         $this->isDangerousStyleAttribute($attr_name, $attr_value) ||
                         $this->isDangerousUrl($attr_name_prefix, $attr_value)) {
@@ -217,6 +218,7 @@ class DOMSanitizer
             $parts = explode(':', strtolower(trim($attribute->value)));
             $target = end($parts);
             if (in_array($target, self::URL_ATTRS, true) ||
+                in_array($target, self::ALWAYS_REMOVED_ATTRS, true) ||
                 $target === 'style' || $target === 'xmlns' ||
                 $parts[0] === 'xmlns' || strncmp($target, 'on', 2) === 0) {
                 return true;
@@ -439,8 +441,20 @@ class DOMSanitizer
      * left `form action="javascript:..."` — a complete, submittable form, since
      * `form`, `button`/`input` and `type` are all allowed — intact end-to-end.
      * (GHSA-mrpv-6x26-mf6c)
+     *
+     * Attributes outside the default allow-list are listed too, because
+     * addAllowedAttributes() can admit them: `formaction` submits a form just
+     * like `action`, and `data`, `codebase` and `ping` also take URLs.
      */
-    const URL_ATTRS = ['href', 'xlink:href', 'action', 'cite', 'poster', 'src', 'srcset', 'background'];
+    const URL_ATTRS = ['href', 'xlink:href', 'action', 'formaction', 'cite', 'poster', 'src', 'srcset', 'background', 'data', 'codebase', 'ping'];
+
+    /**
+     * Attributes removed even when an application adds them to the allow-list.
+     * `srcdoc` holds a whole HTML document that the browser decodes and runs
+     * in the iframe, so neither a scheme check nor attribute escaping makes it
+     * safe.
+     */
+    const ALWAYS_REMOVED_ATTRS = ['srcdoc'];
 
     /**
      * Determines if a URL-bearing attribute contains a dangerous URL scheme
