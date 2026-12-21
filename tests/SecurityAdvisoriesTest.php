@@ -263,4 +263,30 @@ final class SecurityAdvisoriesTest extends TestCase
     {
         return [['formaction'], ['srcdoc'], ['data']];
     }
+
+    /** @dataProvider commentInUrlAttributeProvider */
+    public function testCommentInsideUrlAttributeCannotFormScheme(string $input, string $expected): void
+    {
+        $output = (new DOMSanitizer(DOMSanitizer::HTML))->sanitize($input);
+        $this->assertSame($expected, $output);
+    }
+
+    public static function commentInUrlAttributeProvider(): array
+    {
+        // A comment inside a URL attribute is written out as is, so it is removed
+        // before the scheme checks rather than after them.
+        return [
+            'href' => ['<a href="java<!---->script:alert(1)">x</a>', '<a>x</a>'],
+            'comment with text' => ['<a href="java<!--x-->script:alert(1)">x</a>', '<a>x</a>'],
+            'single quotes' => ["<a href='java<!---->script:alert(1)'>x</a>", '<a>x</a>'],
+            'leading space' => ['<a href=" java<!---->script:alert(1)">x</a>', '<a>x</a>'],
+            'mixed case' => ['<a href="JaVa<!---->ScRiPt:alert(1)">x</a>', '<a>x</a>'],
+            'form action' => ['<form action="java<!---->script:alert(1)"><button>go</button></form>', '<form><button>go</button></form>'],
+            'data URL' => ['<a href="da<!---->ta:text/html,x">x</a>', '<a>x</a>'],
+            'nested comments' => ['<a href="java<!--<!---->-->script:alert(1)">x</a>', '<a href="java--&gt;script:alert(1)">x</a>'],
+            'comment completed by removal' => ['<a href="java<!-<!---->-->script:alert(1)">x</a>', '<a href="java<!--->script:alert(1)">x</a>'],
+            'ordinary link' => ['<a href="https://example.com/<!--c-->path">x</a>', '<a href="https://example.com/path">x</a>'],
+            'ampersand kept' => ['<a href="https://example.com/?a=1<!---->&amp;b=2">x</a>', '<a href="https://example.com/?a=1&amp;b=2">x</a>'],
+        ];
+    }
 }

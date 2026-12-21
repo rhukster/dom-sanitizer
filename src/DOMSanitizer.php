@@ -136,7 +136,7 @@ class DOMSanitizer
                 }
                 for($j = $element->attributes->length; --$j >= 0;) {
                     $attr_name = $element->attributes->item($j)->name;
-                    $attr_value = $element->attributes->item($j)->textContent;
+                    $attr_value = $this->stripAttributeComments($element->attributes->item($j));
                     $attr_prefix = $element->attributes->item($j)->prefix;
                     $attr_name_prefix = $attr_name;
                     if ($attr_prefix !== '') {
@@ -198,6 +198,39 @@ class DOMSanitizer
                 $this->sanitizeDocumentNodes($child);
             }
         }
+    }
+
+    /**
+     * Removes `<!-- ... -->` from an attribute's value and returns the value.
+     *
+     * The HTML serializer writes a comment inside a URL attribute out as it is, so
+     * the value the checks see has to be the value that ends up in the output. A
+     * comment can split a scheme (`java<!---->script:`), so it is removed here,
+     * before the checks, and repeated until none is left, since removing one can
+     * complete another.
+     *
+     * @param \DOMAttr $attr
+     * @return string
+     */
+    protected function stripAttributeComments(\DOMAttr $attr): string
+    {
+        $value = $attr->textContent;
+        if (strpos($value, '<!--') === false) {
+            return $value;
+        }
+
+        do {
+            $previous = $value;
+            $value = (string)preg_replace(self::HTML_COMMENTS, '', $value);
+        } while ($value !== $previous);
+
+        // Replace the text node: assigning ->value would parse `&` as an entity reference.
+        while ($attr->firstChild) {
+            $attr->removeChild($attr->firstChild);
+        }
+        $attr->appendChild($attr->ownerDocument->createTextNode($value));
+
+        return $value;
     }
 
     /**
@@ -844,7 +877,10 @@ class DOMSanitizer
         $output = preg_replace(self::JAVASCRIPT_ATTR, '', $output);
         $output = preg_replace(self::SNEAKY_ONLOAD, '', $output);
         $output = preg_replace(self::SNEAKY_DATA_URL, '', $output);
-        $output = preg_replace(self::HTML_COMMENTS, '', $output);
+        // No comment strip here: comment nodes are removed from the document before it
+        // is serialized, and a comment strip on the output would rewrite attribute
+        // values after they were checked (`java<!---->script:` became `javascript:`).
+        // Attribute values lose their comments in stripAttributeComments().
         return $output;
     }
 
