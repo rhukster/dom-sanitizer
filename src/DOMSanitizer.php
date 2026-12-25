@@ -18,7 +18,13 @@ class DOMSanitizer
     // Quotes inside url() are optional per CSS Values 4 §4.4, and `data:` is
     // as much a resource load as http:. Requiring a quote here let
     // `url(//evil.example/x)` through on every attribute. (GHSA-jfrr-ch68-f2w9)
-    const EXTERNAL_URL = "/url\s*\(\s*[\"']?[\\x00-\\x20]*(ftp:\/\/|http:\/\/|https:\/\/|\/\/|data:)/i";
+    // The slashes after a scheme are optional too: the URL parser resolves
+    // `http:host/x` on an https page to `http://host/x`, so the scheme alone is
+    // matched, as in CSS_EXTERNAL_SCHEME.
+    const EXTERNAL_URL = "/url\s*\(\s*[\"']?[\\x00-\\x20]*(ftp:|https?:|\/\/|data:)/i";
+    // JAVASCRIPT_ATTR, SNEAKY_ONLOAD, SNEAKY_DATA_URL, HTML_TAGS and XML_TAGS are
+    // no longer applied to the output; see regexCleaning() and saveDocument().
+    // They are kept so code that refers to them keeps working.
     const JAVASCRIPT_ATTR = "/(\s(?:href|xlink\:href|action|formaction|cite|poster|src|srcset|background|data|codebase|ping)\s*=\s*\"javascript:.*?\")/i";
     const SNEAKY_ONLOAD = "/(\s(?:href|xlink\:href|action|formaction|cite|poster|src|srcset|background|data|codebase|ping)\s*=\s*\"data:.*onload.*?\")/i";
     // Belt-and-braces for the post-serialization pass: any `data:` URL attribute
@@ -156,22 +162,17 @@ class DOMSanitizer
             }
         }
 
-        $output = $this->saveDocument($document);
+        // Nothing below may change the markup the checks above passed: a regex on
+        // the serialized string can't tell an attribute value from text. The
+        // html/body wrappers and the XML declaration are therefore left out while
+        // serializing, not cut out of the string afterwards.
+        $output = $this->saveDocument($document, $options);
 
         $output = $this->regexCleaning($output);
 
-        if ($options['remove-html-tags']) {
-            $output = preg_replace(self::HTML_TAGS, '', $output);
-        }
-
-        if ($options['remove-xml-tags']) {
-            $output = preg_replace(self::XML_TAGS, '', $output);
-        }
-
-        if ($options['compress-output']) {
-                    $output = preg_replace(self::WHITESPACE_FROM, self::WHITESPACE_TO, $output);
-                }
-
+        // Whitespace compression only removes or collapses whitespace. It never
+        // adds or removes a quote or an angle bracket, so it cannot end an
+        // attribute value or start a tag.
         if ($options['compress-output']) {
             $output = preg_replace(self::WHITESPACE_FROM, self::WHITESPACE_TO, $output);
         }
@@ -268,10 +269,16 @@ class DOMSanitizer
      * element (an <img> breaks out into HTML). Text that would tokenize as
      * markup there is rejected; a bare `<` such as `(width < 600px)` is still
      * plain text to the browser. (GHSA-g55m-q82j-v95j)
+     *
+     * Foreign content also decodes character references, which raw text never
+     * does, so the browser's CSS parser would see text the CSS checks never saw.
+     * Text that holds a reference is rejected too. A
+     * reference can be written without its `;`, so any `&` followed by `#` or a
+     * letter counts; CSS nesting's `&` is followed by neither.
      */
     protected function hasMarkupInForeignStyle(\DOMElement $element): bool
     {
-        if ($this->document_type !== self::HTML || !preg_match('~<[a-z!/?]~i', $element->textContent)) {
+        if ($this->document_type !== self::HTML || !preg_match('~<[a-z!/?]|&[#a-z]~i', $element->textContent)) {
             return false;
         }
 
@@ -426,13 +433,17 @@ class DOMSanitizer
      * same normalizer runs here, making every url()-carrying attribute agree.
      * (GHSA-cjfg-j8jp-5xvc)
      *
+     * A presentation attribute is parsed with its property's CSS grammar, so
+     * `mask="image-set('https://...')"` loads an image with no url() at all.
+     * The quoted-string scan the style paths use runs here as well.
+     *
      * @param $attr_value
      * @return bool
      */
     protected function isExternalUrl($attr_value): bool
     {
         foreach ($this->cssViews((string) $attr_value) as $css) {
-            if (preg_match(self::EXTERNAL_URL, $css)) {
+            if (preg_match(self::EXTERNAL_URL, $css) || $this->hasExternalSchemeInImageContext($css)) {
                 return true;
             }
         }
@@ -604,14 +615,16 @@ class DOMSanitizer
 
     /**
      * Functions that fetch a resource named by a quoted string argument.
+     * `src()` is url() with a string argument (CSS Values 4).
      */
-    const CSS_IMAGE_FUNCTIONS = ['image-set', '-webkit-image-set', 'cross-fade', '-webkit-cross-fade', 'image'];
+    const CSS_IMAGE_FUNCTIONS = ['image-set', '-webkit-image-set', 'cross-fade', '-webkit-cross-fade', 'image', 'src'];
 
     /**
      * Single string- and paren-aware pass over normalized CSS. Flags a quoted
      * string beginning with an off-origin scheme when it is an argument (at any
      * nesting depth) to an image function, or the value of a custom property that
-     * `var()` could later feed into one. Legitimate uses -- a relative image-set
+     * `var()` could later feed into one. An `@property` rule's `initial-value`
+     * is a custom property's value too. Legitimate uses -- a relative image-set
      * candidate, or a URL merely displayed via `content` -- are left alone.
      *
      * @param string $css
@@ -656,7 +669,7 @@ class DOMSanitizer
                             return true;
                         }
                     }
-                    if (strncmp($prop, '--', 2) === 0) {
+                    if (strncmp($prop, '--', 2) === 0 || strtolower($prop) === 'initial-value') {
                         return true;
                     }
                 }
@@ -867,20 +880,20 @@ class DOMSanitizer
     }
 
     /**
-     * Does various regex cleanup
+     * Post-serialization cleanup hook. It no longer changes the output.
      *
-     * @param $output
+     * It used to run JAVASCRIPT_ATTR, SNEAKY_ONLOAD, SNEAKY_DATA_URL and an HTML
+     * comment strip over the serialized string, where a regex can't tell an
+     * attribute value from text. isDangerousUrl() applies the same scheme policy
+     * to the DOM before serialization, and comments are removed there too
+     * (sanitizeDocumentNodes(), stripAttributeComments()). Kept so subclasses
+     * that override or call it keep working.
+     *
+     * @param string $output
      * @return string
      */
     protected function regexCleaning(string $output): string
     {
-        $output = preg_replace(self::JAVASCRIPT_ATTR, '', $output);
-        $output = preg_replace(self::SNEAKY_ONLOAD, '', $output);
-        $output = preg_replace(self::SNEAKY_DATA_URL, '', $output);
-        // No comment strip here: comment nodes are removed from the document before it
-        // is serialized, and a comment strip on the output would rewrite attribute
-        // values after they were checked (`java<!---->script:` became `javascript:`).
-        // Attribute values lose their comments in stripAttributeComments().
         return $output;
     }
 
@@ -960,24 +973,117 @@ class DOMSanitizer
     }
 
     /**
-     * Saves appropriate DOMDocument object
+     * Serializes the document.
+     *
+     * With `remove-html-tags`, the doctype and the html and body elements are
+     * left out and their children written in their place. With
+     * `remove-xml-tags`, the XML declaration is left out. Both happen on the
+     * DOM, never on the serialized string, since libxml writes `<` unescaped in
+     * some attribute values.
      *
      * @param \DOMDocument $document
+     * @param array $options
      * @return false|string
      */
-    protected function saveDocument(\DOMDocument $document)
+    protected function saveDocument(\DOMDocument $document, array $options = [])
     {
+        $xml = $this->document_type === self::SVG || $this->document_type === self::MATHML;
+        $unwrap = !empty($options['remove-html-tags']);
+        $dropDeclaration = $xml && !empty($options['remove-xml-tags']);
 
-        switch ($this->document_type) {
-            case self::SVG:
-            case self::MATHML:
-                $content = $document->saveXML($document);
-                break;
-            default:
-                $content = $document->saveHTML($document);
+        if (!$unwrap && !$dropDeclaration) {
+            return $xml ? $document->saveXML($document) : $document->saveHTML($document);
+        }
+
+        $content = '';
+        if ($xml && !$dropDeclaration && preg_match('/^<\?xml[^>]*\?>\n?/', (string) $document->saveXML($document), $m)) {
+            // The declaration libxml writes first; its content is libxml's own.
+            $content = $m[0];
+        }
+
+        if ($unwrap) {
+            $this->unwrapNestedRootTags($document);
+        }
+
+        $trim = false;
+        return $content . $this->serializeChildren($document, $unwrap, $trim);
+    }
+
+    /**
+     * Serializes a node's children, writing the children of an html or body
+     * element in its place when $unwrap is set. Whitespace right after a tag
+     * that is left out is dropped, as the old output regex did.
+     *
+     * @param \DOMNode $parent
+     * @param bool $unwrap
+     * @param bool $trim
+     * @return string
+     */
+    private function serializeChildren(\DOMNode $parent, bool $unwrap, bool &$trim): string
+    {
+        $document = $parent instanceof \DOMDocument ? $parent : $parent->ownerDocument;
+        $xml = $this->document_type === self::SVG || $this->document_type === self::MATHML;
+        $content = '';
+
+        foreach ($parent->childNodes as $child) {
+            if ($unwrap && $child->nodeType === XML_DOCUMENT_TYPE_NODE) {
+                $trim = true;
+                continue;
+            }
+            if ($unwrap && $this->isRootTag($child)) {
+                $trim = true;
+                $content .= $this->serializeChildren($child, $unwrap, $trim);
+                $trim = true;
+                continue;
+            }
+            $chunk = $xml ? $document->saveXML($child) : $document->saveHTML($child);
+            if ($trim) {
+                $chunk = ltrim($chunk);
+                $trim = $chunk === '';
+            }
+            $content .= $chunk;
         }
 
         return $content;
+    }
+
+    /**
+     * Replaces every html and body element inside another element with its
+     * children. Those on the path from the document down are left for
+     * serializeChildren(), since a document can't hold more than one element.
+     *
+     * @param \DOMDocument $document
+     */
+    protected function unwrapNestedRootTags(\DOMDocument $document): void
+    {
+        $elements = [];
+        foreach ($document->getElementsByTagName('*') as $element) {
+            if (!$this->isRootTag($element)) {
+                continue;
+            }
+            for ($node = $element->parentNode; $this->isRootTag($node); $node = $node->parentNode) {
+            }
+            if ($node instanceof \DOMElement) {
+                $elements[] = $element;
+            }
+        }
+
+        foreach ($elements as $element) {
+            $parent = $element->parentNode;
+            while ($element->firstChild) {
+                $parent->insertBefore($element->firstChild, $element);
+            }
+            $parent->removeChild($element);
+        }
+    }
+
+    /**
+     * @param \DOMNode $node
+     * @return bool
+     */
+    private function isRootTag(\DOMNode $node): bool
+    {
+        return $node instanceof \DOMElement && in_array(strtolower($node->localName), self::$root, true);
     }
 
     /**
