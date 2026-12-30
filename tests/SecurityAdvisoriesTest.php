@@ -397,4 +397,40 @@ final class SecurityAdvisoriesTest extends TestCase
         $output = (new DOMSanitizer(DOMSanitizer::HTML))->sanitize('<style>@property --c{syntax:"<color>";inherits:false;initial-value:red}</style><p>x</p>');
         $this->assertStringContainsString('initial-value:red', $output);
     }
+
+    /** @dataProvider namespaceDeclarationProvider */
+    public function testNamespaceDeclarationsAreWrittenEscaped(int $mode, string $input): void
+    {
+        $output = (new DOMSanitizer($mode))->sanitize($input);
+        // Depending on the libxml release the element is removed or its value is
+        // escaped; either way no tag may appear inside an attribute value.
+        $this->assertStringNotContainsString('<img', $output);
+        $this->assertStringContainsString('kept', $output);
+    }
+
+    public static function namespaceDeclarationProvider(): array
+    {
+        $svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>kept</text><desc>%s</desc></svg>';
+        $math = '<math xmlns="http://www.w3.org/1998/Math/MathML"><mtext>kept</mtext>%s</math>';
+
+        return [
+            'prefixed' => [DOMSanitizer::SVG, sprintf($svg, '<title><g xmlns:x="&lt;/title&gt;&lt;img src=x&gt;"/></title>')],
+            'default' => [DOMSanitizer::SVG, sprintf($svg, '<title><g xmlns="&lt;/title&gt;&lt;img src=x&gt;"/></title>')],
+            'used by an attribute' => [DOMSanitizer::SVG, sprintf($svg, '<title><g xmlns:x="&lt;/title&gt;&lt;img src=x&gt;" x:fill="red"/></title>')],
+            'inside style' => [DOMSanitizer::SVG, sprintf($svg, '<style><g xmlns:x="&lt;/style&gt;&lt;img src=x&gt;"/></style>')],
+            'on a wrapper tag' => [DOMSanitizer::SVG, sprintf($svg, '<title><body xmlns:x="&lt;/title&gt;&lt;img src=x&gt;"><g/></body></title>')],
+            'redeclared by a child' => [DOMSanitizer::SVG, sprintf($svg, '<title><g xmlns:x="&lt;/title&gt;&lt;img src=x&gt;"><g xmlns:x="urn:y"/></g></title>')],
+            'MathML' => [DOMSanitizer::MATHML, sprintf($math, '<mi xmlns:x="&lt;img src=x&gt;"/>')],
+        ];
+    }
+
+    public function testOrdinaryNamespaceDeclarationsArePreserved(): void
+    {
+        $input = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:e="http://example.com/?a=1&amp;b=2"><a xlink:href="#a"><text>x</text></a><rect id="a&lt;b&gt;c"/></svg>';
+        $output = (new DOMSanitizer(DOMSanitizer::SVG))->sanitize($input);
+        $this->assertStringContainsString('xmlns:xlink="http://www.w3.org/1999/xlink"', $output);
+        $this->assertStringContainsString('xmlns:e="http://example.com/', $output);
+        $this->assertStringContainsString('<a xlink:href="#a"><text>x</text></a>', $output);
+        $this->assertStringContainsString('<rect id="a&lt;b&gt;c"/>', $output);
+    }
 }

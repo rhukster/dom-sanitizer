@@ -131,6 +131,10 @@ class DOMSanitizer
             $tag_name = $element->tagName;
             $tag_name_lower = strtolower($tag_name);
             if(in_array($tag_name_lower, $tags)) {
+                if ($this->hasUnescapedNamespace($element)) {
+                    $element->parentNode->removeChild($element);
+                    continue;
+                }
                 if ($this->hasDangerousAnimationTarget($element)) {
                     $element->parentNode->removeChild($element);
                     continue;
@@ -232,6 +236,28 @@ class DOMSanitizer
         $attr->appendChild($attr->ownerDocument->createTextNode($value));
 
         return $value;
+    }
+
+    /**
+     * Namespace declarations are not in DOMElement::$attributes, so the attribute
+     * checks never see them, and some libxml releases write their values without
+     * escaping `<` and `>`. Every other attribute value is escaped, so the tag on
+     * its own has to hold exactly one of each. No valid namespace URI contains
+     * either character.
+     *
+     * The tag is serialized from a shallow copy rather than read with XPath's
+     * namespace axis, which takes quadratic time in the number of declarations.
+     */
+    protected function hasUnescapedNamespace(\DOMElement $element): bool
+    {
+        // The HTML parser has no namespace declarations; xmlns is an ordinary attribute.
+        if ($this->document_type === self::HTML) {
+            return false;
+        }
+
+        $tag = (string)$element->ownerDocument->saveXML($element->cloneNode(false));
+
+        return substr_count($tag, '<') !== 1 || substr_count($tag, '>') !== 1;
     }
 
     /**
